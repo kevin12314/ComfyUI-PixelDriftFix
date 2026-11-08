@@ -13,6 +13,7 @@ A ComfyUI custom node designed to eliminate pixel drifting, stretching, and mino
 - source and output image should be similar, should have at least 10 similar points.
 - can add tiny strip of dupilicate pixels on the edges
 - works with any AI editor, klein, qwen-edit, any one.
+- [2026-11-08] v1.1 code speed-up. now it runs much faster. use default settings. I tested with qwen-image-2.1.
 
 ## Installation
 

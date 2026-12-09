@@ -15,6 +15,16 @@ A ComfyUI custom node designed to eliminate pixel drifting, stretching, and mino
 - works with any AI editor, klein, qwen-edit, any one.
 - [2026-11-08] v1.1 code speed-up. now it runs much faster. use default settings. I tested with qwen-image-2.1.
 
+## Outputs
+
+- `fixed_image` carries the aligned image and keeps the edited input's alpha when it is RGBA.
+- `mask` carries the aligned alpha as `[B, H, W]` with 0 for transparent and 1 for opaque. An RGB edited input produces an all-ones mask.
+- `fixed_rgb` carries the same aligned colors as a three-channel image.
+
+Pass alpha as the fourth channel of `edited_image`. If your loader provides a separate mask, combine it with the image first. When using ComfyUI's Bypass, use `fixed_image` to pass the original edited input downstream. The derived outputs are computed when the node runs.
+
+Alpha and output-port behavior adapted from [datOne23's fork](https://github.com/datOne23/ComfyUI-PixelDriftFix).
+
 ## Installation
 
 Install via git URL in comfy manager. Restart.

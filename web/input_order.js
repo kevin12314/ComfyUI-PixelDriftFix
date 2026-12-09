@@ -1,9 +1,18 @@
 import { app } from "../../scripts/app.js";
 
-function migrateInputOrder(graph) {
+function migratePorts(graph) {
     const reordered = new Set();
     for (const node of graph.nodes ?? []) {
         if (node.type !== "PixelDriftFix") continue;
+        if (node.outputs?.length === 1 && node.outputs[0].type === "IMAGE") {
+            node.outputs[0].name = "fixed_image";
+            delete node.outputs[0].localized_name;
+            node.outputs.push(
+                { name: "mask", type: "MASK", links: null },
+                { name: "fixed_rgb", type: "IMAGE", links: null },
+            );
+        }
+
         const [source, edited] = node.inputs ?? [];
         if (source?.name !== "source_image" || edited?.name !== "edited_image") continue;
 
@@ -23,13 +32,13 @@ function migrateInputOrder(graph) {
     }
 
     for (const subgraph of graph.definitions?.subgraphs ?? []) {
-        migrateInputOrder(subgraph);
+        migratePorts(subgraph);
     }
 }
 
 app.registerExtension({
     name: "PixelDriftFix.InputOrder",
     beforeConfigureGraph(graphData) {
-        migrateInputOrder(graphData);
+        migratePorts(graphData);
     },
 });

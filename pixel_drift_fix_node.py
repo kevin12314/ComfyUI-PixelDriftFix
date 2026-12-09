@@ -22,11 +22,10 @@ except ImportError:
 # Tensor <-> OpenCV helpers
 # ---------------------------------------------------------------------------
 
-def _to_bgr_batch(t: torch.Tensor):
+def _to_uint8_batch(t: torch.Tensor):
     if t.ndim == 3:
         t = t.unsqueeze(0)
-    arr = (t.detach().cpu().float().numpy() * 255.0).clip(0, 255).astype(np.uint8)
-    return [cv2.cvtColor(arr[i], cv2.COLOR_RGB2BGR) for i in range(arr.shape[0])]
+    return (t.detach().cpu().float().numpy() * 255.0).clip(0, 255).astype(np.uint8)
 
 
 # ---------------------------------------------------------------------------
@@ -131,14 +130,19 @@ def _refine_with_ecc(orig_bgr, mod_bgr, M_full, downscale):
 # Warp modes
 # ---------------------------------------------------------------------------
 
-def _warp_flat(mod_bgr, M_full):
+def _warp_flat(mod_bgr, alpha, M_full):
     h, w = mod_bgr.shape[:2]
-    return cv2.warpPerspective(
+    warped = cv2.warpPerspective(
         mod_bgr, M_full, (w, h),
         flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    if alpha is not None:
+        alpha = cv2.warpPerspective(
+            alpha, M_full, (w, h),
+            flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+    return warped, alpha
 
 
-def _warp_mesh(mod_bgr, M_full, pts_mod, pts_orig, max_mesh_points, step_size=30):
+def _warp_mesh(mod_bgr, alpha, M_full, pts_mod, pts_orig, max_mesh_points, step_size=30):
     """
     Fast piecewise-affine-equivalent mesh warp.
       1. Cap inlier points (plus boundary anchors) to max_mesh_points.
@@ -152,7 +156,7 @@ def _warp_mesh(mod_bgr, M_full, pts_mod, pts_orig, max_mesh_points, step_size=30
     """
     h, w = mod_bgr.shape[:2]
     if not _HAS_SCIPY or pts_mod is None or len(pts_mod) < 4:
-        return _warp_flat(mod_bgr, M_full)
+        return _warp_flat(mod_bgr, alpha, M_full)
 
     # --- boundary anchors in orig space, mapped to mod space via M_inv ---
     M_inv = np.linalg.inv(M_full.astype(np.float64))
@@ -209,19 +213,26 @@ def _warp_mesh(mod_bgr, M_full, pts_mod, pts_orig, max_mesh_points, step_size=30
     map_x = (base_full[:, :, 0] + rx).astype(np.float32)
     map_y = (base_full[:, :, 1] + ry).astype(np.float32)
 
-    return cv2.remap(
+    warped = cv2.remap(
         mod_bgr, map_x, map_y, cv2.INTER_LINEAR,
         borderMode=cv2.BORDER_REPLICATE)
+    if alpha is not None:
+        alpha = cv2.remap(
+            alpha, map_x, map_y, cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+    return warped, alpha
 
 
 # ---------------------------------------------------------------------------
 # Per-image driver
 # ---------------------------------------------------------------------------
 
-def _fix_one(orig_bgr, mod_bgr, method, max_mesh_points, downscale, refine_ecc):
+def _fix_one(orig_bgr, mod_bgr, alpha, method, max_mesh_points, downscale, refine_ecc):
     h, w = orig_bgr.shape[:2]
-    mod_bgr = cv2.resize(mod_bgr, (w, h), interpolation=cv2.INTER_AREA) \
-        if mod_bgr.shape[:2] != (h, w) else mod_bgr
+    if mod_bgr.shape[:2] != (h, w):
+        mod_bgr = cv2.resize(mod_bgr, (w, h), interpolation=cv2.INTER_AREA)
+        if alpha is not None:
+            alpha = cv2.resize(alpha, (w, h), interpolation=cv2.INTER_AREA)
 
     # Hardcoded SIFT tuning (matches original) + flat_4_points speed budget.
     inl_mod, inl_orig, M_full = _sift_match(
@@ -233,17 +244,14 @@ def _fix_one(orig_bgr, mod_bgr, method, max_mesh_points, downscale, refine_ecc):
     )
 
     if M_full is None:
-        return mod_bgr  # no match, return unchanged
+        return mod_bgr, alpha
 
     if refine_ecc:
         M_full = _refine_with_ecc(orig_bgr, mod_bgr, M_full, downscale)
 
     if method == "mesh":
-        warped = _warp_mesh(mod_bgr, M_full, inl_mod, inl_orig, max_mesh_points)
-    else:
-        warped = _warp_flat(mod_bgr, M_full)
-
-    return warped
+        return _warp_mesh(mod_bgr, alpha, M_full, inl_mod, inl_orig, max_mesh_points)
+    return _warp_flat(mod_bgr, alpha, M_full)
 
 
 def fix_pixel_drift(source_tensor, edited_tensor, method="flat_4_points",
@@ -251,18 +259,35 @@ def fix_pixel_drift(source_tensor, edited_tensor, method="flat_4_points",
     device = edited_tensor.device
     dtype = edited_tensor.dtype
 
-    src_list = _to_bgr_batch(source_tensor)
-    ed_list = _to_bgr_batch(edited_tensor)
+    source_frames = [
+        cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+        for frame in _to_uint8_batch(source_tensor)
+    ]
+    edited_frames = _to_uint8_batch(edited_tensor)
+    has_alpha = edited_frames.shape[-1] == 4
 
-    out = []
-    for i, ed_bgr in enumerate(ed_list):
-        s_bgr = src_list[i] if i < len(src_list) else src_list[0]
-        warped = _fix_one(s_bgr, ed_bgr, method, max_mesh_points,
-                          downscale, refine_ecc)
-        out.append(cv2.cvtColor(warped, cv2.COLOR_BGR2RGB))
+    rgb_frames = []
+    alpha_frames = []
+    for i, edited in enumerate(edited_frames):
+        source_bgr = source_frames[i] if i < len(source_frames) else source_frames[0]
+        edited_bgr = cv2.cvtColor(edited, cv2.COLOR_RGB2BGR)
+        alpha = edited[:, :, 3] if has_alpha else None
+        warped, alpha = _fix_one(source_bgr, edited_bgr, alpha, method,
+                                 max_mesh_points, downscale, refine_ecc)
+        rgb_frames.append(cv2.cvtColor(warped, cv2.COLOR_BGR2RGB))
+        if has_alpha:
+            alpha_frames.append(alpha)
 
-    arr = np.stack(out, 0).astype(np.float32) / 255.0
-    return torch.from_numpy(arr).to(device=device, dtype=dtype)
+    rgb = np.stack(rgb_frames).astype(np.float32) / 255.0
+    fixed_rgb = torch.from_numpy(rgb).to(device=device, dtype=dtype)
+    if not has_alpha:
+        mask = torch.ones(fixed_rgb.shape[:-1], dtype=torch.float32, device=device)
+        return fixed_rgb, mask, fixed_rgb
+
+    alpha = np.stack(alpha_frames).astype(np.float32) / 255.0
+    mask = torch.from_numpy(alpha).to(device=device)
+    fixed_image = torch.cat((fixed_rgb, mask.to(dtype=dtype).unsqueeze(-1)), dim=-1)
+    return fixed_image, mask, fixed_rgb
 
 
 # ---------------------------------------------------------------------------
@@ -300,18 +325,17 @@ class PixelDriftFixNode:
             },
         }
 
-    RETURN_TYPES = ("IMAGE",)
+    RETURN_TYPES = ("IMAGE", "MASK", "IMAGE")
+    RETURN_NAMES = ("fixed_image", "mask", "fixed_rgb")
     FUNCTION = "apply"
     CATEGORY = "image/alignment"
 
     def apply(self, source_image, edited_image, method, max_mesh_points,
               downscale, refine_ecc):
-        return (
-            fix_pixel_drift(
-                source_image, edited_image,
-                method=method,
-                max_mesh_points=max_mesh_points,
-                downscale=downscale,
-                refine_ecc=refine_ecc,
-            ),
+        return fix_pixel_drift(
+            source_image, edited_image,
+            method=method,
+            max_mesh_points=max_mesh_points,
+            downscale=downscale,
+            refine_ecc=refine_ecc,
         )

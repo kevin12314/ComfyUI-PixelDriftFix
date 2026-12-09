@@ -274,8 +274,8 @@ class PixelDriftFixNode:
     def INPUT_TYPES(s):
         return {
             "required": {
-                "source_image": ("IMAGE",),
                 "edited_image": ("IMAGE",),
+                "source_image": ("IMAGE",),
                 "method": (["flat_4_points", "mesh"], {
                     "default": "flat_4_points",
                     "tooltip": "flat_4_points gives better results and is faster. Mesh is experimental, don't use it."
